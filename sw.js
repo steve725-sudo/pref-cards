@@ -1,6 +1,6 @@
 /* Service worker: precache the app shell, serve cache-first, never touch Supabase traffic.
    Bump VERSION on every deploy that changes any file below. */
-const VERSION = 'pc-v3';
+const VERSION = 'pc-v4';
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest',
   'app.css', 'fonts.css',
