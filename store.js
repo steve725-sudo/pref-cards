@@ -368,15 +368,25 @@ var Store = {
 };
 
 /* ---------- claude.use shim ---------- */
+function readBytes(blob) {
+  if (blob.arrayBuffer) return blob.arrayBuffer();
+  return new Promise(function (res, rej) { var fr = new FileReader(); fr.onload = function () { res(fr.result); }; fr.onerror = function () { rej(fr.error || new Error('read failed')); }; fr.readAsArrayBuffer(blob); });
+}
 function isIOS() { return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1); }
 var assets = {
   upload: async function (blob, o) {
     o = o || {};
     if (!blob || typeof blob.size !== 'number') throw err('invalid_request', 'not a file');
     if (blob.size > 30 * 1024 * 1024) throw err('too_large', 'file too large');
-    var type = o.type || blob.type || 'application/octet-stream';
-    var id = await putBlob(blob, { type: type, name: o.name || blob.name || '' });
-    return { id: id, url: '', sizeBytes: blob.size, contentType: type };
+    var type = o.type || blob.type || 'application/octet-stream', name = o.name || blob.name || '';
+    /* Copy the bytes now. iOS Safari can keep a picked File in IndexedDB only as a pointer to a temporary
+       file; once iOS clears that file the stored copy reads back empty and uploads as an empty body. */
+    var buf;
+    try { buf = await readBytes(blob); } catch (e) { throw err('unreadable', 'file could not be read'); }
+    if (!buf || !buf.byteLength) throw err('unreadable', 'file is empty');
+    var copy = new Blob([buf], { type: type });
+    var id = await putBlob(copy, { type: type, name: name });
+    return { id: id, url: '', sizeBytes: copy.size, contentType: type };
   },
   delete: async function (id) { await deleteBlob(id); return { deleted: true }; },
   list: async function () { return { assets: blobList().map(function (b) { return { id: b.id, url: '', contentType: b.type, sizeBytes: b.size, createdAt: '' }; }), usage: {} }; }

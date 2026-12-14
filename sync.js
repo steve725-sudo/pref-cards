@@ -9,11 +9,17 @@ var PAGE = 1000, CHUNK = 100, OVERLAP_MS = 120000;
 
 function extOf(type) { return /jpeg|jpg/i.test(type) ? 'jpg' : /png/i.test(type) ? 'png' : /pdf/i.test(type) ? 'pdf' : /webp/i.test(type) ? 'webp' : 'bin'; }
 function isNetErr(e) { var m = String(e && (e.message || e.error_description || e) || ''); return /failed to fetch|networkerror|network request|load failed|timeout|offline|ERR_INTERNET/i.test(m); }
+function readBytes(blob) {
+  if (!blob) return Promise.resolve(null);
+  if (blob.arrayBuffer) return blob.arrayBuffer();
+  return new Promise(function (res, rej) { var fr = new FileReader(); fr.onload = function () { res(fr.result); }; fr.onerror = function () { rej(fr.error || new Error('read failed')); }; fr.readAsArrayBuffer(blob); });
+}
 
 function create(opts) {
   var store = opts.store, client = opts.client || null, win = opts.window || root;
   var S = { status: 'signedout', user: null, lastSync: null, lastError: '', running: false, pending: 0, detail: '', ready: false, recovery: false };
   var subs = [], debounceT = null, again = false, intervalT = null, blobInflight = new Map(), started = false;
+  var blobIssues = { unreadable: [], msg: '' };
 
   function pendingCount() { return store.outboxSize() + store.blobList().filter(function (b) { return b.deleted || !b.uploaded; }).length; }
   function compute() {
@@ -91,6 +97,7 @@ function create(opts) {
   async function pushBlobs(uid) {
     var c = getClient(), errs = 0;
     var list = store.blobList();
+    blobIssues = { unreadable: [], msg: '' };
     for (var i = 0; i < list.length; i++) {
       var b = list[i], path = uid + '/' + b.id + '.' + extOf(b.type);
       try {
@@ -101,13 +108,32 @@ function create(opts) {
         } else if (!b.uploaded) {
           var row = await store.getBlob(b.id);
           if (!row) { await store.blobDone(b.id, 'purged'); continue; }
-          var u = await c.storage.from(BUCKET).upload(path, row.blob, { contentType: b.type, upsert: true });
+          /* Send the bytes, not the stored Blob. A file iOS has lost reads back empty and would otherwise
+             go up as an empty request ("No content provided"); this names it instead. */
+          var bytes = null;
+          try { bytes = await readBytes(row.blob); } catch (e) { bytes = null; }
+          if (!bytes || !bytes.byteLength) { errs++; blobIssues.unreadable.push(b.name || (/pdf/i.test(b.type) ? 'a PDF' : 'a photo')); continue; }
+          var u = await c.storage.from(BUCKET).upload(path, bytes, { contentType: b.type, upsert: true });
           if (u && u.error) throw u.error;
           await store.blobDone(b.id, 'uploaded');
         }
-      } catch (e) { errs++; if (isNetErr(e)) throw e; S.detail = 'Upload failed: ' + (e.message || e); }
+      } catch (e) {
+        errs++; if (isNetErr(e)) throw e;
+        var m = (e && (e.message || e.error)) || String(e);
+        if (!blobIssues.msg) blobIssues.msg = m;
+        S.detail = 'Upload failed: ' + m;
+      }
     }
     return errs;
+  }
+  function blobMessage() {
+    var u = blobIssues.unreadable, out = [];
+    if (u.length) {
+      var names = u.slice(0, 3).map(function (n) { return /^a (PDF|photo)$/.test(n) ? n : '“' + n + '”'; }).join(', ') + (u.length > 3 ? ' and ' + (u.length - 3) + ' more' : '');
+      out.push('This device can no longer read ' + names + '. ' + (u.length > 1 ? 'On each card, remove the file, save, then add it again.' : 'On its card, remove it, save, then add it again.'));
+    }
+    if (blobIssues.msg) out.push('Upload failed: ' + blobIssues.msg);
+    return out.join(' ') || 'Some photos or files could not be uploaded.';
   }
   async function pushRecords(uid) {
     var c = getClient(), list = store.outboxList(), n = 0;
@@ -158,7 +184,7 @@ function create(opts) {
       pulled = await pull();
       S.lastSync = new Date().toISOString(); await store.setMeta('lastSync', S.lastSync);
       S.detail = 'Pushed ' + pushed + ', pulled ' + pulled + (blobErrs ? ', ' + blobErrs + ' files failed' : '') + '.';
-      if (blobErrs) S.lastError = 'Some photos or files could not be uploaded.';
+      if (blobErrs) S.lastError = blobMessage();
     } catch (e) {
       S.netErr = isNetErr(e);
       S.lastError = (e && (e.message || e.error_description)) || String(e);
